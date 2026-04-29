@@ -100,6 +100,25 @@ def can_reassign(role):           return role in ("admin","it_support_desk")
 def can_manage_users(role):       return role == "admin"
 def can_view_all_tickets(role):   return role in ("admin","it_support_desk")
 
+def determine_assigned_team(title, description, ticket_type):
+    """Determine the assigned team based on category keywords."""
+    text = " ".join(filter(None, [title, description, ticket_type])).lower()
+    if any(k in text for k in ("network","lan","switch","ip")):
+        return "Network Team"
+    if any(k in text for k in ("virus","malware","security","edr","phishing")):
+        return "Cybersecurity Team"
+    if any(k in text for k in ("hardware","software","printer","laptop","pc","desktop","monitor","application","app","install","update","patch")):
+        return "IT Team"
+    return "IT Help Desk"
+
+def assign_dept_for_team(team_name):
+    return {
+        "IT Help Desk": "IT",
+        "IT Team": "IT",
+        "Network Team": "Network",
+        "Cybersecurity Team": "Security",
+    }.get(team_name, "IT")
+
 # ── Inventory field ownership ─────────────────────────────────────────────────
 
 ORG_FIELDS = [
@@ -674,6 +693,7 @@ def init_db():
             raised_by        TEXT NOT NULL,
             raised_by_role   TEXT,
             assigned_dept    TEXT,
+            assigned_team    TEXT DEFAULT 'IT Help Desk',
             pending_team     TEXT,
             asset_id_ref     TEXT,
             status           TEXT DEFAULT 'Open',
@@ -685,6 +705,17 @@ def init_db():
             updated_at       TEXT DEFAULT(datetime('now','localtime')),
             completed_at     TEXT,
             resolved_at      TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS ticket_history(
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            ticket_id    TEXT NOT NULL,
+            action       TEXT NOT NULL,
+            from_team    TEXT,
+            to_team      TEXT,
+            remarks      TEXT,
+            performed_by TEXT,
+            ts           TEXT DEFAULT(datetime('now','localtime'))
         );
 
         CREATE TABLE IF NOT EXISTS audit_log(
@@ -746,6 +777,18 @@ def init_db():
     existing_cols = [r[1] for r in conn.execute("PRAGMA table_info(tickets)").fetchall()]
     if "cyber_verified" not in existing_cols:
         try: conn.execute("ALTER TABLE tickets ADD COLUMN cyber_verified INTEGER DEFAULT 0")
+        except: pass
+
+    # Migrate assigned_team column if missing
+    existing_cols = [r[1] for r in conn.execute("PRAGMA table_info(tickets)").fetchall()]
+    if "assigned_team" not in existing_cols:
+        try: conn.execute("ALTER TABLE tickets ADD COLUMN assigned_team TEXT DEFAULT 'IT Help Desk'")
+        except: pass
+        try:
+            conn.execute("UPDATE tickets SET assigned_team='IT Team' WHERE assigned_team IS NULL OR assigned_team='' AND assigned_dept='IT'")
+            conn.execute("UPDATE tickets SET assigned_team='Network Team' WHERE assigned_team IS NULL OR assigned_team='' AND assigned_dept='Network'")
+            conn.execute("UPDATE tickets SET assigned_team='Cybersecurity Team' WHERE assigned_team IS NULL OR assigned_team='' AND assigned_dept='Security'")
+            conn.execute("UPDATE tickets SET assigned_team='IT Help Desk' WHERE assigned_team IS NULL OR assigned_team=''")
         except: pass
 
     # GAP 3: Migrate requestor detail columns (pre-ticket Step 1 form)
@@ -1009,6 +1052,68 @@ function fillInvEdit(data){
     }else{el.value=data[k];}
   }
 }
+function updateReqLocation(){
+  var parts=[];
+  ['req_block','req_floor','req_room','req_workstation'].forEach(function(name){
+    var el=document.querySelector('[name="'+name+'"]');
+    if(el && el.value.trim()) parts.push(el.value.trim());
+  });
+  var hidden=document.getElementById('req_location_hidden');
+  if(hidden) hidden.value = parts.join(' - ');
+}
+function fillUser(u){
+  var setField=function(name,value){
+    var el=document.querySelector('[name="'+name+'"]');
+    if(el) el.value = value || "";
+  };
+  setField('req_ministry', u.ministry);
+  setField('req_department', u.department);
+  setField('req_block', u.block);
+  setField('req_floor', u.floor);
+  setField('req_room', u.room);
+  setField('req_workstation', u.workstation);
+  setField('req_asset_user', u.name);
+  setField('req_division', u.division);
+  setField('req_designation', u.designation);
+  setField('req_user_email', u.email);
+  setField('req_user_phone', u.phone);
+  setField('req_custodian', u.custodian);
+  updateReqLocation();
+  var list=document.getElementById('search_results');
+  if(list) list.innerHTML='';
+}
+function searchUsers(q){
+  console.log('search triggered', q);
+  var list=document.getElementById('search_results');
+  if(!list) return;
+  var section=document.getElementById('requestor_section');
+  if(section && q && q.length >= 2){ section.style.display = 'block'; }
+  if(!q || q.length < 2){ list.innerHTML=''; return; }
+  fetch('/api/users/search?q='+encodeURIComponent(q))
+    .then(function(res){ return res.json(); })
+    .then(function(data){
+      list.innerHTML='';
+      if(!data || !data.length){
+        var no=document.createElement('div');
+        no.style.padding='8px 10px';
+        no.style.color='#555';
+        no.style.fontSize='13px';
+        no.textContent='No users found.';
+        list.appendChild(no);
+        return;
+      }
+      data.forEach(function(u){
+        var row=document.createElement('div');
+        row.style.cursor='pointer';
+        row.style.padding='8px 10px';
+        row.style.borderBottom='1px solid #e0e0e0';
+        row.style.fontSize='13px';
+        row.textContent = (u.name || '') + ' (' + (u.email || '') + ')' + (u.phone ? ' ' + u.phone : '');
+        row.addEventListener('click', function(){ fillUser(u); });
+        list.appendChild(row);
+      });
+    }).catch(function(){ list.innerHTML=''; });
+}
 /* GAP 8: Asset removal date client-side validation */
 function checkRemovalDate(){
   var st=document.querySelector('select[name="asset_status"]');
@@ -1032,6 +1137,12 @@ document.addEventListener('DOMContentLoaded',function(){
     } else {
       rd.style.border='';
     }
+  });
+  var search=document.getElementById('user_search');
+  if(search) search.addEventListener('input', function(){ searchUsers(this.value); });
+  ['req_block','req_floor','req_room','req_workstation'].forEach(function(name){
+    var el=document.querySelector('[name="'+name+'"]');
+    if(el) el.addEventListener('input', updateReqLocation);
   });
 });
 /* GAP 7: Workflow guidance per ticket type */
@@ -2076,16 +2187,20 @@ def page_tickets(user, flash="", fk="ok",
             "<tr class='{ec}'>"
             "<td><b><a href='/tickets/view?id={tid}' style='color:#1a3e6f'>{tid}</a></b></td>"
             "<td>{ttl}{eb}{pn}{vb}</td>"
+            "<td>{assigned_team}</td>"
             "<td>{type_b}</td>"   # GAP 4: type column
             "<td>{tb}</td><td>{sb}</td><td>{pb}</td>"
             "<td>{aid}</td><td>{sla}</td>"
-            "<td><button class='btn btn-o btn-sm' onclick=\"{upd}\">Update</button></td>"
+            "<td>"
+            "<button class='btn btn-o btn-sm' onclick=\"location.href='/tickets/view?id={tid}'\">View</button> "
+            "<button class='btn btn-o btn-sm' onclick=\"{upd}\">Update</button></td>"
             "</tr>"
         ).format(
             ec="escalated-row" if ef else "",
             tid=esc(t["ticket_id"]), ttl=esc(t["title"]),
             eb=eb, pn=pn, vb=vbadge,
             type_b=type_badge(t["ticket_type"]),
+            assigned_team=esc(t.get("assigned_team") or "IT Help Desk"),
             tb=dept_badge(t["assigned_dept"]),
             sb=status_badge(t["status"]),
             pb=prio_badge(t["priority"]),
@@ -2093,7 +2208,7 @@ def page_tickets(user, flash="", fk="ok",
             sla=sla, upd=upd_js
         )
     if not rows:
-        rows = '<tr><td colspan="8" class="empty">No tickets found.</td></tr>'
+        rows = '<tr><td colspan="10" class="empty">No tickets found.</td></tr>'
 
     # Filter selects
     def st_o(v, l): return '<option value="{}"{}>{}</option>'.format(
@@ -2173,7 +2288,7 @@ def page_tickets(user, flash="", fk="ok",
         '<a href="/tickets" class="btn btn-o">Reset</a>'
         '</div></form>'
         '<div class="card"><table>'
-        '<tr><th>Ticket ID</th><th>Title</th><th>Type</th><th>Team</th>'
+        '<tr><th>Ticket ID</th><th>Title</th><th>Assigned Team</th><th>Type</th><th>Team</th>'
         '<th>Status</th><th>Priority</th><th>Asset</th><th>Age</th><th>Action</th></tr>'
         '{} </table></div>'
 
@@ -2201,11 +2316,15 @@ def page_tickets(user, flash="", fk="ok",
         '<div id="workflow_hint" style="display:none;font-size:11px;color:#1565c0;'
         'background:#e3f2fd;padding:6px 10px;border-radius:5px;margin:8px 0"></div>'
         # GAP 3: Pre-ticket requestor section (Step 1 — IT Support Desk)
+        '<div class="fg full"><label>Search Existing User</label>'
+        '<input type="text" id="user_search" placeholder="Search user by name, email or phone">'
+        '<div id="search_results" style="background:#fff;border:1px solid #d1d8e0;'
+        'border-radius:4px;max-height:180px;overflow:auto;margin-top:6px"></div></div>'
         '<div style="margin-top:10px">'
         '<button type="button" class="btn btn-o btn-sm" onclick="toggleRequestorSection()">'
         '+ Step 1: Organisation &amp; User Details (optional but recommended)</button>'
         '</div>'
-        '<div id="requestor_section" style="display:none;margin-top:10px;'
+        '<div id="requestor_section" style="margin-top:10px;'
         'border:1px solid #c5cae9;border-radius:8px;padding:12px;background:#f3f4fb">'
         '<p style="font-size:11px;color:#555;margin-bottom:10px">'
         'Fill these before creating the ticket (as per Step 1 workflow):</p>'
@@ -2214,8 +2333,15 @@ def page_tickets(user, flash="", fk="ok",
         '<select name="req_ministry">{min_opts}</select></div>'
         '<div class="fg"><label>Department</label>'
         '<select name="req_department">{dept_opts}</select></div>'
-        '<div class="fg"><label>Location</label>'
-        '<input name="req_location" placeholder="Block/Floor/Room"></div>'
+        '<div class="fg"><label>Block</label>'
+        '<select name="req_block">{block_opts}</select></div>'
+        '<div class="fg"><label>Floor</label>'
+        '<select name="req_floor">{floor_opts}</select></div>'
+        '<div class="fg"><label>Room</label>'
+        '<input name="req_room" placeholder="Room"></div>'
+        '<div class="fg"><label>Workstation</label>'
+        '<input name="req_workstation" placeholder="Workstation"></div>'
+        '<input type="hidden" name="req_location" id="req_location_hidden">'
         '<div class="fg"><label>Asset User</label>'
         '<input name="req_asset_user" placeholder="Name of user"></div>'
         '<div class="fg"><label>Division</label>'
@@ -2266,6 +2392,8 @@ def page_tickets(user, flash="", fk="ok",
         uso=upd_sts, rah=reassign_html, cyber=cyber_check,
         min_opts=build_dropdown("ministry",""),
         dept_opts=build_dropdown("department",""),
+        block_opts=build_dropdown("block",""),
+        floor_opts=build_dropdown("floor",""),
         div_opts=build_dropdown("division",""),
         desig_opts=build_dropdown("designation",""),
     )
@@ -2284,10 +2412,20 @@ def page_ticket_view(user, ticket_id):
     if not can_view_all_tickets(user["role"]) and t["assigned_dept"] != dept_filter:
         conn.close(); return None
 
+    asset_info = None
+    if t["asset_id_ref"]:
+        asset_info = conn.execute(
+            "SELECT device_name, asset_category FROM inventory WHERE asset_id=?",
+            (t["asset_id_ref"],)).fetchone()
+
     # Fetch history from audit_log (all entries mentioning this ticket_id)
     history = conn.execute(
         "SELECT * FROM audit_log WHERE detail LIKE ? ORDER BY ts ASC",
         ("%{}%".format(ticket_id),)).fetchall()
+
+    transfer_history = conn.execute(
+        "SELECT * FROM ticket_history WHERE ticket_id=? ORDER BY ts ASC",
+        (ticket_id,)).fetchall()
     conn.close()
 
     def row(label, val):
@@ -2313,12 +2451,14 @@ def page_ticket_view(user, ticket_id):
         cv_badge,
         row("Ticket ID",  t["ticket_id"])
         + row("Title",    t["title"])
-        + row("Type",     t["ticket_type"])
+        + row("Assigned Team", t.get("assigned_team") or "IT Help Desk")
         + row("Team",     t["assigned_dept"])
         + row("Raised By",t["raised_by"])
         + row("Role",     role_display(t["raised_by_role"] or ""))
         + row("Location", t["location"])
         + row("Asset ID", t["asset_id_ref"])
+        + (row("Asset Name", asset_info["device_name"]) if asset_info and asset_info["device_name"] else "")
+        + (row("Asset Category", asset_info["asset_category"]) if asset_info and asset_info["asset_category"] else "")
         + row("Created",  t["created_at"])
         + row("Assigned At", t["assigned_at"])
         + row("Completed At",t["completed_at"])
@@ -2348,6 +2488,46 @@ def page_ticket_view(user, ticket_id):
             'Step 1 — Requestor / Organisation Details</div>'
             '<table style="min-width:0">{}</table></div>'
         ).format(req_rows)
+
+    transfer_rows = ""
+    for h in transfer_history:
+        transfer_rows += (
+            '<tr><td style="font-size:11px;white-space:nowrap;color:#888">{}</td>'
+            '<td style="font-size:12px;font-weight:bold">{}</td>'
+            '<td style="font-size:12px">{}</td>'
+            '<td style="font-size:12px">{}</td>'
+            '<td style="font-size:11px;color:#555">{}</td></tr>'
+        ).format(
+            esc(h["ts"]), esc(h["action"]), esc(h["from_team"] or ""),
+            esc(h["to_team"] or ""), esc(h["remarks"] or "")
+        )
+    if not transfer_rows:
+        transfer_rows = '<tr><td colspan="5" class="empty">No transfer history for this ticket.</td></tr>'
+
+    detail_html += (
+        '<div class="card"><div class="card-title">Transfer History</div>'
+        '<table style="min-width:0"><tr><th>Time</th><th>Action</th>'
+        '<th>From</th><th>To</th><th>Remarks</th></tr>{}</table></div>'
+    ).format(transfer_rows)
+
+    transfer_html = ""
+    if user["role"] in ("admin","it_support_desk","it_team","network_team","cybersecurity_team"):
+        team_options = ""
+        for team in ["IT Help Desk","IT Team","Network Team","Cybersecurity Team"]:
+            team_options += '<option value="{}"{}>{}</option>'.format(
+                team, " selected" if team == (t.get("assigned_team") or "IT Help Desk") else "", team)
+        transfer_html = (
+            '<div class="card"><div class="card-title">Transfer Ticket</div>'
+            '<form method="POST" action="/tickets/transfer">'
+            '<input type="hidden" name="ticket_id" value="{}">'
+            '<div class="fg"><label>Transfer To</label>'
+            '<select name="to_team" required>{}</select></div>'
+            '<div class="fg full"><label>Remarks</label>'
+            '<textarea name="remarks" rows="2" placeholder="Optional comments"></textarea></div>'
+            '<div style="display:flex;gap:10px;justify-content:flex-end;margin-top:8px">'
+            '<button type="submit" class="btn btn-p">Transfer</button>'
+            '</div></form></div>'
+        ).format(esc(ticket_id), team_options)
 
     # Build status timeline
     timeline_html = '<ul class="timeline">'
@@ -2386,7 +2566,8 @@ def page_ticket_view(user, ticket_id):
         '<div class="page-title">Ticket: {}</div>'
         '<a href="/tickets" class="btn btn-o">Back to Tickets</a>'
         '</div>'
-        '{}'
+        '{}'  # details card(s)
+        '{}'  # transfer form card
         '<div style="display:grid;grid-template-columns:1fr 280px;gap:16px">'
         '<div>'
         '<div class="card"><div class="card-title">Activity History</div>'
@@ -2396,7 +2577,7 @@ def page_ticket_view(user, ticket_id):
         '<div><div class="card"><div class="card-title">Status Timeline</div>'
         '{}</div></div>'
         '</div>'
-    ).format(esc(ticket_id), detail_html, hist_rows, timeline_html)
+    ).format(esc(ticket_id), detail_html, transfer_html, hist_rows, timeline_html)
 
     return wrap_page(html, user, "tickets")
 
@@ -2611,7 +2792,9 @@ def page_users(user, flash="", fk="ok"):
             "<td><span class='badge {}'>{}</span></td>"
             "<td><span class='badge {}'>{}</span></td>"
             "<td style='color:#888'>{}</td>"
-            "<td><form method='POST' action='{}' style='display:inline'>"
+            "<td>"
+            "<a href='/users/edit?id={}' class='btn btn-o btn-sm'>Edit</a> "
+            "<form method='POST' action='{}' style='display:inline'>"
             "<input type='hidden' name='uid' value='{}'>"
             "<button type='submit' class='btn btn-o btn-sm'>{}</button>"
             "</form></td></tr>"
@@ -2619,7 +2802,7 @@ def page_users(user, flash="", fk="ok"):
             esc(u["name"]), esc(u["email"]),
             rcls, esc(role_display(u["role"])),
             acls, al, esc(u["created_at"][:16]),
-            ta, u["id"], tl)
+            u["id"], ta, u["id"], tl)
     if not rows:
         rows = '<tr><td colspan="6" class="empty">No users.</td></tr>'
 
@@ -2648,6 +2831,43 @@ def page_users(user, flash="", fk="ok"):
         '<button type="submit" class="btn btn-p">Create User</button>'
         '</div></form></div></div>'
     ).format(rows, MIN_PASSWORD_LEN, sel_opts(role_opts))
+    return wrap_page(content, user, "users")
+
+def page_user_edit(user, edit_user, flash="", fk="ok"):
+    if not edit_user:
+        return '<h2 style="font-family:Arial;padding:30px">User not found.</h2>'
+    role_opts = [
+        ("admin","Admin"),("it_support_desk","IT Support Desk"),
+        ("it_team","IT Team"),("network_team","Network Team"),
+        ("cybersecurity_team","Cybersecurity Team"),
+    ]
+    content = (
+        alert(flash, fk) +
+        '<div class="top-bar"><div class="page-title">Edit User</div>'
+        '<a href="/users" class="btn btn-o">Back to Users</a></div>'
+        '<div class="card" style="max-width:520px">'
+        '<form method="POST" action="/users/edit">'
+        '<input type="hidden" name="uid" value="{uid}">' 
+        '<div class="form-grid">'
+        '<div class="fg"><label>Full Name</label>'
+        '<input name="name" value="{name}" readonly></div>'
+        '<div class="fg"><label>Email</label>'
+        '<input name="email" value="{email}" readonly></div>'
+        '<div class="fg"><label>Role <span class="req">*</span></label>'
+        '<select name="role">{role_opts}</select></div>'
+        '<div class="fg"><label>New Password</label>'
+        '<input name="password" type="password" placeholder="Leave blank to keep current password"></div>'
+        '</div>'
+        '<div style="display:flex;gap:10px;justify-content:flex-end;margin-top:10px">'
+        '<a href="/users" class="btn btn-o">Cancel</a>'
+        '<button type="submit" class="btn btn-p">Save Changes</button>'
+        '</div></form></div>'
+    ).format(
+        uid=esc(edit_user["id"]),
+        name=esc(edit_user["name"]),
+        email=esc(edit_user["email"]),
+        role_opts=sel_opts(role_opts, selected=edit_user["role"])
+    )
     return wrap_page(content, user, "users")
 
 # ── Page: Activity Log ────────────────────────────────────────────────────────
@@ -3016,6 +3236,52 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 fst=self.qv("status"), fdept=self.qv("dept"),
                 fprio=self.qv("prio"), ftype=self.qv("type"), q=self.qv("q"))); return
 
+        if path == "/api/users/search":
+            if not user:
+                self.redirect("/login"); return
+            q = self.qv("q")
+            print("API HIT:", q)
+            if not q or len(q) < 2:
+                self.send_response(200)
+                self.send_header("Content-Type","application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(b"[]")
+                return
+            conn = get_db()
+            pattern = "%" + q + "%"
+            rows = conn.execute(
+                "SELECT DISTINCT asset_user AS name, user_email_id AS email, ministry, department, location, division, designation, user_phone_no AS phone, asset_custodian AS custodian "
+                "FROM inventory WHERE asset_user LIKE ? OR user_email_id LIKE ? OR user_phone_no LIKE ? "
+                "ORDER BY asset_user LIMIT 15",
+                (pattern, pattern, pattern)).fetchall()
+            conn.close()
+            results = []
+            for r in rows:
+                loc = r["location"] or ""
+                parts = [p.strip() for p in loc.split(" - ") if p.strip()]
+                results.append({
+                    "name": r["name"] or "",
+                    "email": r["email"] or "",
+                    "ministry": r["ministry"] or "",
+                    "department": r["department"] or "",
+                    "block": parts[0] if len(parts) > 0 else "",
+                    "floor": parts[1] if len(parts) > 1 else "",
+                    "room": parts[2] if len(parts) > 2 else "",
+                    "workstation": parts[3] if len(parts) > 3 else "",
+                    "division": r["division"] or "",
+                    "designation": r["designation"] or "",
+                    "phone": r["phone"] or "",
+                    "custodian": r["custodian"] or ""
+                })
+            data = json.dumps(results)
+            b = data.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type","application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+            return
+
         # ----- Ticket detail & history (Feature 2) -----
         if path == "/tickets/view":
             ticket_id = self.qv("id")
@@ -3029,6 +3295,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not can_manage_users(user["role"]):
                 self.redirect("/dashboard"); return
             self.send_html(page_users(user)); return
+
+        if path == "/users/edit":
+            if not can_manage_users(user["role"]):
+                self.redirect("/dashboard"); return
+            uid = self.qv("id")
+            conn = get_db()
+            edit_user = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+            conn.close()
+            if not edit_user:
+                self.send_html(page_users(user, "User not found.", "er")); return
+            self.send_html(page_user_edit(user, edit_user)); return
 
         # ----- Dropdown management (Feature 3) -----
         if path == "/dropdowns":
@@ -3490,14 +3767,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     user,"Title and team are required.","er")); return
             tid = next_ticket_id()
             now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            assigned_team = determine_assigned_team(title,
+                self.fv(form,"description"), ttype)
             conn = get_db()
             conn.execute(
                 "INSERT INTO tickets(ticket_id,title,description,ticket_type,priority,"
-                "assigned_dept,raised_by,raised_by_role,status,location,asset_id_ref,"
+                "assigned_dept,assigned_team,raised_by,raised_by_role,status,location,asset_id_ref,"
                 "assigned_at,updated_at,"
                 "req_ministry,req_department,req_location,req_asset_user,"
                 "req_division,req_designation,req_user_email,req_user_phone,req_custodian"
-                ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     tid,
                     title,
@@ -3505,6 +3784,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     ttype,
                     self.fv(form,"priority") or "Normal",
                     dept,
+                    assigned_team,
                     user["name"],
                     user["role"],
                     "Assigned",
@@ -3523,10 +3803,50 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self.fv(form,"req_custodian")
                 )
             )
+            conn.execute(
+                "INSERT INTO ticket_history(ticket_id,action,from_team,to_team,remarks,performed_by)"
+                " VALUES(?,?,?,?,?,?)",
+                (tid, "Created", "", assigned_team, "Auto-routed on creation", user["name"])
+            )
             conn.commit(); conn.close()
             log_action("Ticket Raised", user["name"],
                        "{} | {}: {} -> {}".format(user["role"], tid, title, dept))
             self.redirect("/tickets"); return
+
+        # ── Transfer ticket (manual team transfer) -----------------------------
+        if path == "/tickets/transfer":
+            form      = self.read_form()
+            ticket_id = self.fv(form,"ticket_id")
+            to_team   = self.fv(form,"to_team")
+            remarks   = self.fv(form,"remarks")
+            if user["role"] not in ("admin","it_support_desk","it_team","network_team","cybersecurity_team"):
+                self.redirect("/tickets"); return
+            if not ticket_id or not to_team:
+                self.redirect("/tickets/view?id=" + urllib.parse.quote(ticket_id or "")); return
+            conn = get_db()
+            ticket = conn.execute("SELECT * FROM tickets WHERE ticket_id=?", (ticket_id,)).fetchone()
+            if not ticket:
+                conn.close(); self.redirect("/tickets"); return
+            dept_filter = role_dept_filter(user["role"])
+            if not can_view_all_tickets(user["role"]) and ticket["assigned_dept"] != dept_filter:
+                conn.close()
+                self.send_html(page_tickets(user,"Access denied to this ticket.","er")); return
+            from_team = ticket.get("assigned_team") or "IT Help Desk"
+            assigned_dept = assign_dept_for_team(to_team)
+            conn.execute(
+                "UPDATE tickets SET assigned_team=?,assigned_dept=?,updated_at=datetime('now','localtime')"
+                " WHERE ticket_id=?",
+                (to_team, assigned_dept, ticket_id)
+            )
+            conn.execute(
+                "INSERT INTO ticket_history(ticket_id,action,from_team,to_team,remarks,performed_by)"
+                " VALUES(?,?,?,?,?,?)",
+                (ticket_id, "Transferred", from_team, to_team, remarks, user["name"])
+            )
+            conn.commit(); conn.close()
+            log_action("Ticket Transferred", user["name"],
+                       "{} transferred {} -> {} on {}".format(user["name"], from_team, to_team, ticket_id))
+            self.redirect("/tickets/view?id=" + urllib.parse.quote(ticket_id)); return
 
         # ── Update ticket (with cyber verification + closure validation) ───────
         if path == "/tickets/update":
@@ -3636,6 +3956,56 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.redirect("/users"); return
             except sqlite3.IntegrityError:
                 self.send_html(page_users(user,"Email already registered.","er")); return
+
+        # ── Edit user ──────────────────────────────────────────────────────────
+        if path == "/users/edit":
+            if not can_manage_users(user["role"]):
+                self.redirect("/dashboard"); return
+            form      = self.read_form()
+            uid       = self.fv(form,"uid")
+            new_role  = self.fv(form,"role") or ""
+            password  = self.fv(form,"password")
+
+            if not uid:
+                self.redirect("/users"); return
+            if new_role not in ROLES:
+                conn = get_db()
+                edit_user = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+                conn.close()
+                self.send_html(page_user_edit(user, edit_user, "Invalid role.", "er")); return
+
+            conn = get_db()
+            existing = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+            if not existing:
+                conn.close()
+                self.send_html(page_users(user,"User not found.","er")); return
+
+            updates = ["role=?"]
+            params  = [new_role]
+            detail_parts = []
+            if existing["role"] != new_role:
+                detail_parts.append("role: {} -> {}".format(existing["role"], new_role))
+
+            if password:
+                if len(password) < MIN_PASSWORD_LEN:
+                    conn.close()
+                    self.send_html(page_user_edit(user, existing,
+                        "Password must be at least {} characters.".format(MIN_PASSWORD_LEN), "er")); return
+                updates.append("password=?")
+                params.append(hash_pw(password))
+                detail_parts.append("password changed")
+
+            params.append(uid)
+            conn.execute("UPDATE users SET {} WHERE id=?".format(
+                         ",".join(updates)), params)
+            conn.commit(); conn.close()
+
+            if not detail_parts:
+                detail_parts.append("no changes made")
+            log_action("User Updated", user["name"],
+                       "{} | {}".format(existing["email"], "; ".join(detail_parts)),
+                       user["role"])
+            self.redirect("/users"); return
 
         # ── Activate / Deactivate user ────────────────────────────────────────
         if path in ("/users/activate","/users/deactivate"):
