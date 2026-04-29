@@ -1,0 +1,17 @@
+# Python cache
+__pycache__/
+*.pyc
+
+# Database files
+*.db
+*.db-shm
+*.db-wal
+office_data
+
+# App data folders
+uploads/
+backups/
+
+# Optional
+.env
+*.log
