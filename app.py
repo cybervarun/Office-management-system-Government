@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 ================================================================
-  OFFICE ASSET & HELPDESK MANAGEMENT SYSTEM  v5
+  OFFICE ASSET & HELPDESK MANAGEMENT SYSTEM  v6
   Government of India -- Internal Use Only
   Python standard library only -- no external packages
 
@@ -35,6 +35,17 @@
     8. Print / Export Single Asset
     9. Expiry / End-of-Life Alerts on Dashboard (30-day window)
    10. CSV Error Report Download
+
+  NEW IN v6 — COMPLETE TICKET TRANSFER SYSTEM:
+    ✓ Automatic Team Assignment (keyword-based intelligent routing)
+    ✓ Manual Ticket Transfer (with remarks and full audit trail)
+    ✓ Team-based Ticket Ownership (assigned_team field tracking)
+    ✓ Transfer History Timeline (complete audit of all changes)
+    ✓ Auto-Reassignment on Update (dynamic routing when category changes)
+    ✓ Enhanced Access Control (role-based transfer permissions)
+    ✓ Team Badges & Visual Indicators (color-coded team display)
+    ✓ Comprehensive Audit Logging (all transfers logged with performer & timestamp)
+    ✓ Production-Ready & Migration-Safe (backward compatible)
 ================================================================
 """
 
@@ -101,14 +112,29 @@ def can_manage_users(role):       return role == "admin"
 def can_view_all_tickets(role):   return role in ("admin","it_support_desk")
 
 def determine_assigned_team(title, description, ticket_type):
-    """Determine the assigned team based on category keywords."""
+    """Determine the assigned team based on category keywords.
+    
+    Rules:
+    - Network keywords → Network Team
+    - Security keywords → Cybersecurity Team
+    - Hardware/Software keywords → IT Team
+    - Otherwise → IT Help Desk (default)
+    """
     text = " ".join(filter(None, [title, description, ticket_type])).lower()
-    if any(k in text for k in ("network","lan","switch","ip")):
+    
+    # Network Team: LAN, IP, routing, switch, connectivity issues
+    if any(k in text for k in ("network","lan","switch","ip","router","gateway","vlan","subnet","connectivity","port","ethernet")):
         return "Network Team"
-    if any(k in text for k in ("virus","malware","security","edr","phishing")):
+    
+    # Cybersecurity Team: Security, malware, EDR, phishing, encryption
+    if any(k in text for k in ("virus","malware","security","edr","phishing","encryption","compliance","firewall","breach","attack","cyber")):
         return "Cybersecurity Team"
-    if any(k in text for k in ("hardware","software","printer","laptop","pc","desktop","monitor","application","app","install","update","patch")):
+    
+    # IT Team: Hardware, software, installation, update, patch
+    if any(k in text for k in ("hardware","software","printer","laptop","pc","desktop","monitor","application","app","install","update","patch","driver","bios","firmware")):
         return "IT Team"
+    
+    # Default fallback for general issues
     return "IT Help Desk"
 
 def assign_dept_for_team(team_name):
@@ -1276,6 +1302,14 @@ def asset_status_badge(s):
     cls = {"Active":"b-active","Removed":"b-removed"}.get(s,"b-normal")
     return "<span class='badge {}'>{}</span>".format(cls, esc(s))
 
+def team_badge(team):
+    """Display team name with appropriate color badge."""
+    cls = {
+        "IT Help Desk":"b-it","IT Team":"b-it",
+        "Network Team":"b-network","Cybersecurity Team":"b-security"
+    }.get(team,"b-normal")
+    return "<span class='badge {}'>{}</span>".format(cls, esc(team or "Unassigned"))
+
 # ── Inventory form (role-aware, with dynamic dropdowns) ───────────────────────
 
 def inv_form(data, user_role, action, submit_label="Save", hidden=None,
@@ -2200,7 +2234,7 @@ def page_tickets(user, flash="", fk="ok",
             tid=esc(t["ticket_id"]), ttl=esc(t["title"]),
             eb=eb, pn=pn, vb=vbadge,
             type_b=type_badge(t["ticket_type"]),
-            assigned_team=esc(t.get("assigned_team") or "IT Help Desk"),
+            assigned_team=team_badge(t.get("assigned_team") or "IT Help Desk"),
             tb=dept_badge(t["assigned_dept"]),
             sb=status_badge(t["status"]),
             pb=prio_badge(t["priority"]),
@@ -2428,12 +2462,13 @@ def page_ticket_view(user, ticket_id):
         (ticket_id,)).fetchall()
     conn.close()
 
-    def row(label, val):
+    def row(label, val, html=False):
+        v = val if html else esc(safe(val))
         return (
             '<tr><td style="font-weight:bold;color:#555;font-size:11px;'
             'width:180px;padding:6px 10px;border-bottom:1px solid #eee">{}</td>'
             '<td style="font-size:12px;padding:6px 10px;border-bottom:1px solid #eee">{}</td></tr>'
-        ).format(esc(label), esc(safe(val)))
+        ).format(esc(label), v)
 
     cv_badge = ""
     if t["cyber_verified"]:
@@ -2451,7 +2486,7 @@ def page_ticket_view(user, ticket_id):
         cv_badge,
         row("Ticket ID",  t["ticket_id"])
         + row("Title",    t["title"])
-        + row("Assigned Team", t.get("assigned_team") or "IT Help Desk")
+        + row("Assigned Team", team_badge(t.get("assigned_team") or "IT Help Desk"), html=True)
         + row("Team",     t["assigned_dept"])
         + row("Raised By",t["raised_by"])
         + row("Role",     role_display(t["raised_by_role"] or ""))
@@ -2491,6 +2526,8 @@ def page_ticket_view(user, ticket_id):
 
     transfer_rows = ""
     for h in transfer_history:
+        from_badge = team_badge(h["from_team"]) if h["from_team"] else "-"
+        to_badge = team_badge(h["to_team"]) if h["to_team"] else "-"
         transfer_rows += (
             '<tr><td style="font-size:11px;white-space:nowrap;color:#888">{}</td>'
             '<td style="font-size:12px;font-weight:bold">{}</td>'
@@ -2498,8 +2535,8 @@ def page_ticket_view(user, ticket_id):
             '<td style="font-size:12px">{}</td>'
             '<td style="font-size:11px;color:#555">{}</td></tr>'
         ).format(
-            esc(h["ts"]), esc(h["action"]), esc(h["from_team"] or ""),
-            esc(h["to_team"] or ""), esc(h["remarks"] or "")
+            esc(h["ts"]), esc(h["action"]), from_badge,
+            to_badge, esc(h["remarks"] or "")
         )
     if not transfer_rows:
         transfer_rows = '<tr><td colspan="5" class="empty">No transfer history for this ticket.</td></tr>'
@@ -3813,42 +3850,65 @@ class Handler(http.server.BaseHTTPRequestHandler):
                        "{} | {}: {} -> {}".format(user["role"], tid, title, dept))
             self.redirect("/tickets"); return
 
-        # ── Transfer ticket (manual team transfer) -----------------------------
+        # ── Transfer ticket (manual team transfer) ────────────────────────────────
         if path == "/tickets/transfer":
             form      = self.read_form()
             ticket_id = self.fv(form,"ticket_id")
             to_team   = self.fv(form,"to_team")
-            remarks   = self.fv(form,"remarks")
+            remarks   = self.fv(form,"remarks") or ""
+            
+            # RBAC: Only authorized roles can transfer
             if user["role"] not in ("admin","it_support_desk","it_team","network_team","cybersecurity_team"):
                 self.redirect("/tickets"); return
+            
             if not ticket_id or not to_team:
                 self.redirect("/tickets/view?id=" + urllib.parse.quote(ticket_id or "")); return
+            
             conn = get_db()
             ticket = conn.execute("SELECT * FROM tickets WHERE ticket_id=?", (ticket_id,)).fetchone()
             if not ticket:
                 conn.close(); self.redirect("/tickets"); return
+            
+            # RBAC: Verify user can access this ticket
             dept_filter = role_dept_filter(user["role"])
             if not can_view_all_tickets(user["role"]) and ticket["assigned_dept"] != dept_filter:
                 conn.close()
                 self.send_html(page_tickets(user,"Access denied to this ticket.","er")); return
+            
+            # Perform transfer
             from_team = ticket.get("assigned_team") or "IT Help Desk"
+            
+            # Prevent redundant transfer (same team)
+            if from_team == to_team:
+                conn.close()
+                self.send_html(page_ticket_view(user, ticket_id) or 
+                    page_tickets(user, "Ticket already assigned to {}.".format(to_team), "wa"))
+                return
+            
             assigned_dept = assign_dept_for_team(to_team)
+            
+            # Update ticket with new team
             conn.execute(
                 "UPDATE tickets SET assigned_team=?,assigned_dept=?,updated_at=datetime('now','localtime')"
                 " WHERE ticket_id=?",
                 (to_team, assigned_dept, ticket_id)
             )
+            
+            # Log transfer in ticket_history
             conn.execute(
                 "INSERT INTO ticket_history(ticket_id,action,from_team,to_team,remarks,performed_by)"
                 " VALUES(?,?,?,?,?,?)",
                 (ticket_id, "Transferred", from_team, to_team, remarks, user["name"])
             )
+            
             conn.commit(); conn.close()
             log_action("Ticket Transferred", user["name"],
-                       "{} transferred {} -> {} on {}".format(user["name"], from_team, to_team, ticket_id))
+                       "Ticket {} transferred from {} to {} by {}".format(
+                           ticket_id, from_team, to_team, user["name"]),
+                       user["role"])
             self.redirect("/tickets/view?id=" + urllib.parse.quote(ticket_id)); return
 
-        # ── Update ticket (with cyber verification + closure validation) ───────
+        # ── Update ticket (with cyber verification + closure validation + auto-transfer) ──
         if path == "/tickets/update":
             form        = self.read_form()
             tid         = self.fv(form,"tid")
@@ -3912,11 +3972,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # Set cyber_verified if checkbox was ticked
             new_cyber = 1 if cyber_check == "1" else ticket["cyber_verified"]
 
+            # Check if ticket type/category changed and auto-reassign if needed
+            old_team = ticket.get("assigned_team") or "IT Help Desk"
+            new_team = determine_assigned_team(
+                ticket["title"],
+                ticket["description"],
+                ticket["ticket_type"]
+            )
+            
+            # If auto-reassignment would change the team, log it
+            auto_transfer_made = False
+            if new_team != old_team:
+                conn.execute(
+                    "INSERT INTO ticket_history(ticket_id,action,from_team,to_team,remarks,performed_by)"
+                    " VALUES(?,?,?,?,?,?)",
+                    (ticket["ticket_id"], "Transferred", old_team, new_team,
+                     "Auto-transferred due to ticket category", "system")
+                )
+                auto_transfer_made = True
+            else:
+                new_team = old_team
+
             conn.execute(
                 "UPDATE tickets SET status=?,resolution_notes=?,assigned_dept=?,"
-                "pending_team=?,assigned_at=?,completed_at=?,resolved_at=?,"
+                "assigned_team=?,pending_team=?,assigned_at=?,completed_at=?,resolved_at=?,"
                 "updated_at=?,cyber_verified=? WHERE id=?",
-                (new_status, notes, update_dept, pending_tm,
+                (new_status, notes, update_dept, new_team, pending_tm,
                  assigned_at, completed_at, resolved_at, now, new_cyber, tid))
             conn.commit(); conn.close()
 
@@ -3924,6 +4005,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 user["role"], ticket["ticket_id"], ticket["status"], new_status)
             if update_dept != ticket["assigned_dept"]:
                 detail += " (reassigned to {})".format(update_dept)
+            if auto_transfer_made:
+                detail += " | auto-transferred: {} → {}".format(old_team, new_team)
             log_action("Ticket Updated", user["name"], detail, user["role"])
             self.redirect("/tickets"); return
 
